@@ -1,15 +1,13 @@
 dist
 webapp/dist
 webapp/node_modules
+webapp/test/bundle*.cjs
 server/vendor/
 .history/
+.webinstall
 coverage.txt
 coverage.html
 webapp/sentry.properties
 test.json
-webapp.sha
-webapp.old.sha
-server.sha
-server.old.sha
 **/.DS_Store
 .vscode

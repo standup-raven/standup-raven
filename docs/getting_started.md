@@ -18,15 +18,15 @@ Set up your development environment for building, running, and testing the Stand
 
 #### Go
 
-Requires go version 1.18
+Requires go version 1.26.7 or later (see the `go` directive in `go.mod`)
 
     https://golang.org/doc/install
     
 #### NodeJS
 
-Recommended NodeJS version 14.8.0
+Requires NodeJS 22 or later, built and tested against NodeJS 24
 
-    https://nodejs.org/download/release/v14.8.0/
+    https://nodejs.org/en/download
 
 #### Make
 
@@ -54,19 +54,25 @@ For other platforms, refer to the [official installation guide](https://github.c
 
 Once you have fetched the repo, simply run `$ make dist` from the repo.
 
-This will produce three artifacts in `/dist` directory -
+This will produce one artifact per platform in the `/dist` directory. The
+platforms come from the `server.executables` map in `plugin.json`, so add an
+entry there to build for another one.
 
-| Flavor  | Distribution |
-|-------- | ------------ |
-| Linux   | `mattermost-plugin-standup-raven-vx.y.z-linux-amd64.tar.gz`  |
-| MacOS   | `mattermost-plugin-standup-raven-vx.y.z-darwin-amd64.tar.gz` |
-| Windows | `mattermost-plugin-standup-raven-vx.y.z-windows-amd64.tar.gz`|
+| Flavor              | Distribution |
+| ------------------- | ------------ |
+| Linux (x86-64)      | `mattermost-plugin-standup-raven-vx.y.z-linux-amd64.tar.gz`  |
+| Linux (arm64)       | `mattermost-plugin-standup-raven-vx.y.z-linux-arm64.tar.gz`  |
+| MacOS (Intel)       | `mattermost-plugin-standup-raven-vx.y.z-darwin-amd64.tar.gz` |
+| MacOS (Apple silicon) | `mattermost-plugin-standup-raven-vx.y.z-darwin-arm64.tar.gz` |
+| Windows (x86-64)    | `mattermost-plugin-standup-raven-vx.y.z-windows-amd64.tar.gz`|
 
-This will also install, Glide - the Go package manager.
+Tagged releases are built and published by the `Release` workflow in
+`.github/workflows/release.yml`, so pushing a `vx.y.z` tag is all a release
+needs.
 
 ## 💯 Running Tests
 
-Following command will run all server and webapp tests -
+Following command will run the server tests -
 
     $ make test
     

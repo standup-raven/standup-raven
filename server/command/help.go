@@ -1,7 +1,7 @@
 package command
 
 import (
-	"github.com/mattermost/mattermost-server/v5/model"
+	"github.com/mattermost/mattermost/server/public/model"
 )
 
 func commandHelp() *Config {
@@ -9,7 +9,7 @@ func commandHelp() *Config {
 		AutocompleteData: &model.AutocompleteData{
 			Trigger:  "help",
 			HelpText: "Display Standup Raven help text.", // TODO prepare this help text
-			RoleID:   model.SYSTEM_USER_ROLE_ID,
+			RoleID:   model.SystemUserRoleId,
 		},
 		Validate: validateCommandHelp,
 		Execute:  executeCommandHelp,
@@ -21,16 +21,22 @@ func validateCommandHelp(args []string, context Context) (*model.CommandResponse
 }
 
 func executeCommandHelp(args []string, context Context) (*model.CommandResponse, *model.AppError) {
+	// This list cannot be read from the command registry: the registry's own
+	// initialisation refers to this function, so reading it here is an
+	// initialisation cycle. TestCommandHelp_ListsEveryRegisteredCommand keeps
+	// the two in step instead.
 	helpText := generateHelpText([]*Config{
 		commandConfig(),
 		commandAddMembers(),
 		commandRemoveMembers(),
 		commandStandup(),
+		commandUpdate(),
+		commandWeek(),
 		commandHelp(),
 	})
 
 	return &model.CommandResponse{
-		ResponseType: model.COMMAND_RESPONSE_TYPE_EPHEMERAL,
+		ResponseType: model.CommandResponseTypeEphemeral,
 		Text:         helpText,
 	}, nil
 }

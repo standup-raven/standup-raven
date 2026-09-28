@@ -1,17 +1,23 @@
 {
   "id": "standup-raven",
-  "version": "3.3.2",
+  "version": "4.2.0",
   "name": "Standup Raven",
   "description": "A Mattermost plugin for communicating daily standups across teams",
   "homepage_url": "https://standupraven.com/",
   "support_url": "https://github.com/standup-raven/standup-raven/issues",
-  "icon_path": "webapp/logo.svg",
-  "min_server_version": "6.3.10",
+  "icon_path": "webapp/static/logo.svg",
+  "min_server_version": "11.0.0",
   "webapp": {
     "bundle_path": "webapp/main.js"
   },
   "server": {
-    "executable": "server/plugin.exe"
+    "executables": {
+      "linux-amd64": "server/plugin-linux-amd64",
+      "linux-arm64": "server/plugin-linux-arm64",
+      "darwin-amd64": "server/plugin-darwin-amd64",
+      "darwin-arm64": "server/plugin-darwin-arm64",
+      "windows-amd64": "server/plugin-windows-amd64.exe"
+    }
   },
   "settings_schema": {
     "settings": [
@@ -35,6 +41,20 @@
         "type": "bool",
         "default": true,
         "help_text": "Help improve Standup Raven by sending error reports and diagnostic information. No messages or personal data is stored."
+      },
+      {
+        "key": "respectOutOfOffice",
+        "display_name": "Respect Out Of Office",
+        "type": "bool",
+        "default": true,
+        "help_text": "List members who are marked Out Of Office separately in standup reports, instead of counting them among those who have not submitted."
+      },
+      {
+        "key": "rolloverWarnings",
+        "display_name": "Rollover Warnings",
+        "type": "bool",
+        "default": true,
+        "help_text": "When a member reports what looks like the same item under the same section for three days running, send them a direct message asking whether it is stuck. Lines are matched by the words they share rather than exactly, so wording can change between days. Each member is asked at most once a week per channel."
       }
     ]
   }

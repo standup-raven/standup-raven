@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/mattermost/mattermost-server/v5/model"
+	"github.com/mattermost/mattermost/server/public/model"
 )
 
 type Context struct {
@@ -47,5 +47,7 @@ var commands = map[string]*Config{
 	commandAddMembers().AutocompleteData.Trigger:    commandAddMembers(),
 	commandRemoveMembers().AutocompleteData.Trigger: commandRemoveMembers(),
 	commandStandup().AutocompleteData.Trigger:       commandStandup(),
+	commandUpdate().AutocompleteData.Trigger:        commandUpdate(),
+	commandWeek().AutocompleteData.Trigger:          commandWeek(),
 	commandHelp().AutocompleteData.Trigger:          commandHelp(),
 }

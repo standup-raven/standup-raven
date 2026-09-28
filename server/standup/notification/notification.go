@@ -3,11 +3,12 @@ package notification
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/mattermost/mattermost-server/v5/model"
+	"github.com/mattermost/mattermost/server/public/model"
 	"github.com/pkg/errors"
 
 	"github.com/standup-raven/standup-raven/server/config"
@@ -57,6 +58,12 @@ func SendNotificationsAndReports() error {
 		return err
 	}
 	if err := sendAllStandupReport(pendingStandupReportChannelIDs); err != nil {
+		return err
+	}
+
+	// The window closing is what makes the day's lines final, so the rollover
+	// check runs for exactly the channels that just closed.
+	if err := sendRolloverWarnings(pendingWindowCloseNotificationChannelIDs); err != nil {
 		return err
 	}
 
@@ -128,27 +135,56 @@ func SendStandupReport(channelIDs []string, date otime.OTime, visibility string,
 
 		// names of channel standup members who haven't yet submitted their standup
 		var membersNoStandup []string
+
+		// names of members who are away, who are listed separately rather than
+		// counted among those who have not submitted
+		var membersOutOfOffice []string
+
+		respectOutOfOffice := config.GetConfig() != nil && config.GetConfig().RespectOutOfOffice
+		statusCache := map[string]bool{}
+
+		var membersGone []string
+
 		for _, userID := range standupConfig.Members {
-			userStandup, err := standup.GetUserStandup(userID, channelID, date)
-			if err != nil {
-				return err
-			} else if userStandup == nil {
-				// if user has not submitted standup
-				logger.Info("Could not fetch standup for user: "+userID, nil)
+			user, appErr := config.Mattermost.GetUser(userID)
+			if accountIsGone(user, appErr) {
+				membersGone = append(membersGone, userID)
 
-				user, appErr := config.Mattermost.GetUser(userID)
-				if appErr != nil {
-					logger.Error("Couldn't fetch user", appErr, map[string]interface{}{"userID": userID})
-					return errors.New(appErr.Error())
-				}
-
-				membersNoStandup = append(membersNoStandup, user.Username)
+				continue
+			}
+			if appErr != nil {
+				// Not "no such user", so the member is kept and simply skipped
+				// for this run: one member missing from a report beats no report
+				// at all, which is what a fatal error here used to mean.
+				logger.Error("Couldn't fetch user", appErr, map[string]interface{}{"userID": userID})
 
 				continue
 			}
 
-			members = append(members, userStandup)
+			userStandup, err := standup.GetUserStandup(userID, channelID, date)
+			if err != nil {
+				return err
+			}
+
+			if userStandup != nil {
+				members = append(members, userStandup)
+
+				continue
+			}
+
+			// if user has not submitted standup
+			logger.Info("Could not fetch standup for user: "+userID, nil)
+
+			if respectOutOfOffice && isOutOfOffice(userID, statusCache) {
+				membersOutOfOffice = append(membersOutOfOffice, user.Username)
+
+				continue
+			}
+
+			membersNoStandup = append(membersNoStandup, user.Username)
 		}
+
+		dropGoneMembers(channelID, membersGone)
 
 		members, err = sortUserStandups(members)
 		if err != nil {
@@ -159,6 +195,7 @@ func SendStandupReport(channelIDs []string, date otime.OTime, visibility string,
 			standupConfig,
 			members,
 			membersNoStandup,
+			membersOutOfOffice,
 			channelID,
 			date,
 		)
@@ -202,6 +239,7 @@ func generateReport(
 	standupConfig *standup.Config,
 	members []*standup.UserStandup,
 	membersNoStandup []string,
+	membersOutOfOffice []string,
 	channelID string,
 	date otime.OTime,
 ) (*model.Post, error) {
@@ -210,9 +248,9 @@ func generateReport(
 
 	switch standupConfig.ReportFormat {
 	case config.ReportFormatTypeAggregated:
-		post, err = generateTypeAggregatedStandupReport(standupConfig, members, membersNoStandup, channelID, date)
+		post, err = generateTypeAggregatedStandupReport(standupConfig, members, membersNoStandup, membersOutOfOffice, channelID, date)
 	case config.ReportFormatUserAggregated:
-		post, err = generateUserAggregatedStandupReport(standupConfig, members, membersNoStandup, channelID, date)
+		post, err = generateUserAggregatedStandupReport(standupConfig, members, membersNoStandup, membersOutOfOffice, channelID, date)
 	default:
 		err = errors.New("Unknown report format encountered for channel: " + channelID + ", report format: " + standupConfig.ReportFormat)
 		logger.Error("Unknown report format encountered for channel", err, nil)
@@ -223,6 +261,60 @@ func generateReport(
 	}
 
 	return post, err
+}
+
+// accountIsGone reports whether a member's account can no longer take part: it
+// has been purged (the lookup reports that it does not exist) or deactivated.
+// Such a member can never submit a standup, so the standup stops expecting one
+// rather than reporting them as missing for ever.
+func accountIsGone(user *model.User, appErr *model.AppError) bool {
+	if appErr != nil {
+		return appErr.StatusCode == http.StatusNotFound
+	}
+
+	return user == nil || user.DeleteAt > 0
+}
+
+// dropGoneMembers removes members whose accounts are gone from a channel's
+// standup, logging what it removed.
+func dropGoneMembers(channelID string, userIDs []string) {
+	if len(userIDs) == 0 {
+		return
+	}
+
+	removed, err := standup.RemoveMembers(channelID, userIDs)
+	if err != nil {
+		logger.Error("Couldn't drop members whose accounts are gone", err, map[string]interface{}{"channelID": channelID})
+
+		return
+	}
+
+	if len(removed) > 0 {
+		logger.Info(fmt.Sprintf(
+			"Dropped %d member(s) whose accounts are gone from the standup of channel %s",
+			len(removed),
+			channelID,
+		), nil)
+	}
+}
+
+// isOutOfOffice reports whether a member is away. This uses Mattermost's own Out
+// Of Office status rather than a calendar integration, and caches the answer for
+// the length of a report run so a channel asks about nobody twice.
+func isOutOfOffice(userID string, cache map[string]bool) bool {
+	if away, known := cache[userID]; known {
+		return away
+	}
+
+	status, appErr := config.Mattermost.GetUserStatus(userID)
+	if appErr != nil {
+		logger.Error("Couldn't fetch user status", appErr, map[string]interface{}{"userID": userID})
+	}
+
+	away := appErr == nil && status != nil && status.Status == model.StatusOutOfOffice
+	cache[userID] = away
+
+	return away
 }
 
 func sortUserStandups(userStandups []*standup.UserStandup) ([]*standup.UserStandup, error) {
@@ -327,16 +419,14 @@ func filterChannelNotification(channelIDs map[string]string) ([]string, []string
 		if status := shouldSendStandupReport(notificationStatus, standupConfig); status == ChannelNotificationStatusSend {
 			logger.Debug(fmt.Sprintf("Channel [%s] needs standup report", channelID), nil)
 			standupReportChannels = append(standupReportChannels, channelID)
-		} else if status == ChannelNotificationStatusSent {
-			// pass
-		} else if shouldSendWindowCloseNotification(notificationStatus, standupConfig) == ChannelNotificationStatusSend {
+		} else if status != ChannelNotificationStatusSent &&
+			shouldSendWindowCloseNotification(notificationStatus, standupConfig) == ChannelNotificationStatusSend {
 			if standupConfig.WindowCloseReminderEnabled {
 				logger.Debug(fmt.Sprintf("Channel [%s] needs window close notification", channelID), nil)
 				windowCloseNotificationChannels = append(windowCloseNotificationChannels, channelID)
 			}
-		} else if status == ChannelNotificationStatusSent {
-			// pass
-		} else if shouldSendWindowOpenNotification(notificationStatus, standupConfig) == ChannelNotificationStatusSend {
+		} else if status != ChannelNotificationStatusSent &&
+			shouldSendWindowOpenNotification(notificationStatus, standupConfig) == ChannelNotificationStatusSend {
 			if standupConfig.WindowOpenReminderEnabled {
 				logger.Debug(fmt.Sprintf("Channel [%s] needs window open notification", channelID), nil)
 				windowOpenNotificationChannels = append(windowOpenNotificationChannels, channelID)
@@ -377,7 +467,7 @@ func shouldSendWindowCloseNotification(notificationStatus *ChannelNotificationSt
 		return ChannelNotificationStatusSent
 	}
 
-	windowDuration := standupConfig.WindowCloseTime.GetTime(standupConfig.Timezone).Time.Sub(standupConfig.WindowOpenTime.GetTime(standupConfig.Timezone).Time)
+	windowDuration := standupConfig.WindowCloseTime.GetTime(standupConfig.Timezone).Sub(standupConfig.WindowOpenTime.GetTime(standupConfig.Timezone).Time)
 	targetDurationSeconds := windowDuration.Seconds() * config.WindowCloseNotificationDurationPercentage
 	targetDuration, _ := time.ParseDuration(fmt.Sprintf("%fs", targetDurationSeconds))
 
@@ -407,9 +497,28 @@ func sendWindowOpenNotification(channelIDs []string) {
 		post := &model.Post{
 			ChannelId: channelID,
 			UserId:    config.GetConfig().BotUserID,
-			Type:      model.POST_DEFAULT,
+			Type:      model.PostTypeDefault,
 			Message:   "Please start filling your standup!",
 		}
+
+		// The button hands the click back to the plugin, which asks the clicking
+		// user's client to open the modal for this channel. The URL is relative
+		// to the plugin, which Mattermost resolves against the server it runs on.
+		post.AddProp("attachments", []*model.MessageAttachment{
+			{
+				Actions: []*model.PostAction{
+					{
+						Id:   "open_standup_modal",
+						Name: "Fill standup",
+						Type: model.PostActionTypeButton,
+						Integration: &model.PostActionIntegration{
+							URL:     config.URLPluginBase + config.PathOpenStandup,
+							Context: map[string]any{"channel_id": channelID},
+						},
+					},
+				},
+			},
+		})
 
 		post, appErr := config.Mattermost.CreatePost(post)
 		if appErr != nil {
@@ -451,22 +560,32 @@ func sendWindowCloseNotification(channelIDs []string) error {
 		logger.Debug("Fetching members with pending standup reports", nil)
 
 		var usersPendingStandup []string
+		var membersGone []string
+
 		for _, userID := range standupConfig.Members {
+			user, appErr := config.Mattermost.GetUser(userID)
+			if accountIsGone(user, appErr) {
+				membersGone = append(membersGone, userID)
+
+				continue
+			}
+			if appErr != nil {
+				logger.Error("Couldn't find user with user ID", appErr, map[string]interface{}{"userID": userID})
+
+				continue
+			}
+
 			userStandup, err := standup.GetUserStandup(userID, channelID, otime.Now(standupConfig.Timezone))
 			if err != nil {
 				return err
 			}
 
 			if userStandup == nil {
-				user, err := config.Mattermost.GetUser(userID)
-				if err != nil {
-					logger.Error("Couldn't find user with user ID", err, map[string]interface{}{"userID": userID})
-					return err
-				}
-
 				usersPendingStandup = append(usersPendingStandup, user.Username)
 			}
 		}
+
+		dropGoneMembers(channelID, membersGone)
 
 		// no need to send reminder if everyone has filled their standup
 		if len(usersPendingStandup) == 0 {
@@ -480,7 +599,7 @@ func sendWindowCloseNotification(channelIDs []string) error {
 		post := &model.Post{
 			ChannelId: channelID,
 			UserId:    config.GetConfig().BotUserID,
-			Type:      model.POST_DEFAULT,
+			Type:      model.PostTypeDefault,
 			Message:   message,
 		}
 
@@ -515,6 +634,7 @@ func generateTypeAggregatedStandupReport(
 	standupConfig *standup.Config,
 	userStandups []*standup.UserStandup,
 	membersNoStandup []string,
+	membersOutOfOffice []string,
 	channelID string,
 	date otime.OTime,
 ) (*model.Post, error) {
@@ -534,7 +654,10 @@ func generateTypeAggregatedStandupReport(
 			header := fmt.Sprintf("##### %s %s", util.UserIcon(userStandup.UserID), userDisplayName)
 
 			if userStandup.Standup[sectionTitle] != nil && len(*userStandup.Standup[sectionTitle]) > 0 {
-				userTasks[sectionTitle] += fmt.Sprintf("%s\n1. %s\n", header, strings.Join(*userStandup.Standup[sectionTitle], "\n1. "))
+				// The section's type decides how its lines are shown: numbered
+				// for a question answered in lines, verbatim for work notes.
+				body := standup.SectionBody(standupConfig.SectionType(sectionTitle), *userStandup.Standup[sectionTitle])
+				userTasks[sectionTitle] += fmt.Sprintf("%s\n%s\n", header, body)
 			} else {
 				userNoTasks[sectionTitle] = append(userNoTasks[sectionTitle], userDisplayName)
 			}
@@ -546,6 +669,10 @@ func generateTypeAggregatedStandupReport(
 	if len(userStandups) > 0 {
 		if len(membersNoStandup) > 0 {
 			text += fmt.Sprintf("%s %s not submitted their standup.\n", strings.Join(membersNoStandup, ", "), util.HasHave(len(membersNoStandup)))
+		}
+
+		if len(membersOutOfOffice) > 0 {
+			text += fmt.Sprintf("%s %s out of office.\n", strings.Join(membersOutOfOffice, ", "), util.IsAre(len(membersOutOfOffice)))
 		}
 
 		for _, sectionTitle := range standupConfig.Sections {
@@ -575,6 +702,7 @@ func generateUserAggregatedStandupReport(
 	standupConfig *standup.Config,
 	userStandups []*standup.UserStandup,
 	membersNoStandup []string,
+	membersOutOfOffice []string,
 	channelID string,
 	date otime.OTime,
 ) (*model.Post, error) {
@@ -599,7 +727,11 @@ func generateUserAggregatedStandupReport(
 			}
 
 			userTask += fmt.Sprintf("##### %s\n", sectionTitle)
-			userTask += "1. " + strings.Join(*userStandup.Standup[sectionTitle], "\n1. ") + "\n\n"
+
+			// Work notes are shown as they were written, on their own lines
+			// rather than in a numbered list, so that a fenced block or a link
+			// in them survives the report.
+			userTask += standup.SectionBody(standupConfig.SectionType(sectionTitle), *userStandup.Standup[sectionTitle]) + "\n\n"
 		}
 
 		userTasks += userTask
@@ -610,6 +742,10 @@ func generateUserAggregatedStandupReport(
 	if len(userStandups) > 0 {
 		if len(membersNoStandup) > 0 {
 			text += fmt.Sprintf("\n@%s %s not submitted their standup\n\n", strings.Join(membersNoStandup, ", @"), util.HasHave(len(membersNoStandup)))
+		}
+
+		if len(membersOutOfOffice) > 0 {
+			text += fmt.Sprintf("\n@%s %s out of office\n\n", strings.Join(membersOutOfOffice, ", @"), util.IsAre(len(membersOutOfOffice)))
 		}
 
 		text += userTasks
@@ -629,9 +765,16 @@ func generateUserAggregatedStandupReport(
 func getUserDisplayName(userID string) (string, error) {
 	user, appErr := config.Mattermost.GetUser(userID)
 	if appErr != nil {
+		if accountIsGone(nil, appErr) {
+			// Their standup is still worth reporting, even though the account it
+			// belonged to is gone, so show it under the user ID.
+			return userID, nil
+		}
+
 		return "", errors.New(appErr.Error())
 	}
-	return user.GetDisplayName(model.SHOW_FULLNAME), nil
+
+	return user.GetDisplayName(model.ShowFullName), nil
 }
 
 func addReminderPost(postID string, channelID string) error {
